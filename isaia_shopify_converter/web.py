@@ -25,6 +25,8 @@ ASSET_DIR = ROOT / "assets"
 OUTPUT_DIR = ROOT / "output" / "web"
 UPLOAD_DIR = ROOT / "tmp" / "uploads"
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024
+DOWNLOAD_TTL_SECONDS = 2 * 60 * 60
+MAX_DOWNLOAD_FILES = 10
 
 
 HTML_PAGE = """<!doctype html>
@@ -577,8 +579,10 @@ class WebHandler(BaseHTTPRequestHandler):
         if int(self.headers.get("Content-Length", "0")) > MAX_UPLOAD_BYTES:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "File troppo grandi")
             return
+        run_dir = None
         try:
-            upload_paths, use_ai = self._save_uploads()
+            _cleanup_storage()
+            run_dir, upload_paths, use_ai = self._save_uploads()
             if not upload_paths:
                 self.send_error(HTTPStatus.BAD_REQUEST, "Nessun file caricato")
                 return
@@ -587,9 +591,13 @@ class WebHandler(BaseHTTPRequestHandler):
             products, _, mode = convert(upload_paths, output_path, use_ai=use_ai)
             final_path = _unique_output_path(_download_filename(products, upload_paths))
             output_path.rename(final_path)
+            _cleanup_storage()
         except Exception as exc:
             self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
             return
+        finally:
+            if run_dir:
+                shutil.rmtree(run_dir, ignore_errors=True)
         page = (
             RESULT_PAGE.replace("__COUNT__", str(len(products)))
             .replace("__MODE__", html.escape(mode))
@@ -597,7 +605,7 @@ class WebHandler(BaseHTTPRequestHandler):
         )
         self._send_html(page)
 
-    def _save_uploads(self) -> tuple[list[Path], bool]:
+    def _save_uploads(self) -> tuple[Path, list[Path], bool]:
         content_type = self.headers.get("Content-Type", "")
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         message = BytesParser(policy=default).parsebytes(
@@ -626,7 +634,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 payload = part.get_payload(decode=True)
                 f.write(payload or b"")
             paths.append(target)
-        return paths, use_ai
+        return run_dir, paths, use_ai
 
     def _download(self, file_id: str) -> None:
         safe_name = Path(file_id).name
@@ -693,9 +701,28 @@ def _unique_output_path(filename: str) -> Path:
         counter += 1
 
 
+def _cleanup_storage() -> None:
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(UPLOAD_DIR, ignore_errors=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    csv_files = sorted(
+        (path for path in OUTPUT_DIR.glob("*.csv") if path.is_file()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    now = time.time()
+    for index, path in enumerate(csv_files):
+        age = now - path.stat().st_mtime
+        if index >= MAX_DOWNLOAD_FILES or age > DOWNLOAD_TTL_SECONDS:
+            path.unlink(missing_ok=True)
+
+
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_storage()
     host = os.getenv("ISAIA_WEB_HOST", "0.0.0.0" if os.getenv("PORT") else "127.0.0.1")
     port = int(os.getenv("PORT") or os.getenv("ISAIA_WEB_PORT", "8765"))
     server = ThreadingHTTPServer((host, port), WebHandler)
